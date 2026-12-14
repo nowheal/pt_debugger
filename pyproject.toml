@@ -1,0 +1,26 @@
+[project]
+name = "pt-debugger"
+version = "0.1.0"
+description = "Графический отладчик программ на Python"
+requires-python = ">=3.11"
+dependencies = []
+
+[dependency-groups]
+dev = [
+    "coverage>=7.18,<8",
+    "pytest>=9.2.0",
+    "pytest-cov>=7.1.0",
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+
+[tool.coverage.run]
+source = ["pt_debugger"]
+concurrency = ["multiprocessing"]
+# Сбор покрытия не должен заменять трассировку bdb через sys.settrace.
+core = "sysmon"
+
+[tool.coverage.report]
+fail_under = 80
+show_missing = true
