@@ -1,5 +1,6 @@
 """Запуск программы и обмен командами с дочерним процессом."""
 
+import json
 import multiprocessing
 from dataclasses import dataclass
 from pathlib import Path
@@ -40,11 +41,11 @@ class LaunchOptions:
 class Session:
     """Предоставить GUI и пакетному режиму одинаковый интерфейс отладки."""
 
-    def __init__(self, options, breakpoints=(), *, debug=False):
+    def __init__(self, options, breakpoints=(), *, debug=False, guards=(), stop_on_exception=False):
         context = multiprocessing.get_context("spawn")
         self.connection, child = context.Pipe()
         self.process = context.Process(
-            target=run_program, args=(child, options, list(breakpoints), debug)
+            target=run_program, args=(child, options, list(breakpoints), debug, list(guards), stop_on_exception)
         )
         self.finished = False
         try:
@@ -69,7 +70,13 @@ class Session:
         try:
             if not self.connection.poll(timeout):
                 return None
-            event = self.connection.recv()
+            event = json.loads(self.connection.recv_bytes())
+            if not isinstance(event, dict) or "type" not in event:
+                raise ValueError("Некорректное событие")
+            for frame in event.get("frames", []):
+                frame["locals"] = [tuple(row) for row in frame["locals"]]
+        except (ValueError, KeyError, TypeError):
+            event = {"type": "finished", "code": 1, "error": "Некорректные данные от процесса программы"}
         except (EOFError, OSError):
             event = {"type": "finished", "code": 1, "error": "Процесс программы неожиданно завершился"}
         self.finished = event["type"] == "finished"

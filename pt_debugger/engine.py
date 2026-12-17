@@ -2,34 +2,23 @@
 
 import bdb
 import os
-import reprlib
-from itertools import islice
+import threading
+import time
 
 from .source import canonical_path, validate_breakpoint
+from .values import ValuePreview, change_local, type_name
 
 
-class ValuePreview(reprlib.Repr):
-    """Ограничить размер вывода и не вызывать repr пользовательских объектов."""
+DEBUGGER_DIRECTORY = canonical_path(os.path.dirname(__file__)) + os.sep
 
-    def repr1(self, value, level):
-        value_type = type(value)
-        if value_type in (type(None), bool, int, float, complex, str, bytes, list, tuple, dict):
-            try:
-                return super().repr1(value, level)
-            except ValueError:
-                pass
-        return f"<{value_type.__name__}>"
 
-    def repr_dict(self, value, level):
-        if not value:
-            return "{}"
-        if level <= 0:
-            return "{...}"
-        items = [f"{self.repr1(key, level - 1)}: {self.repr1(item, level - 1)}"
-                 for key, item in islice(value.items(), self.maxdict)]
-        if len(value) > self.maxdict:
-            items.append("...")
-        return "{" + ", ".join(items) + "}"
+def compile_condition(condition):
+    """Проверить выражение до замены уже работающей точки."""
+    try:
+        condition = condition.strip()
+        return compile(condition, "<условие точки>", "eval") if condition else None
+    except SyntaxError as error:
+        raise ValueError(f"Ошибка в условии точки: {error.msg}") from error
 
 
 class Debugger(bdb.Bdb):
@@ -44,6 +33,15 @@ class Debugger(bdb.Bdb):
         self.mode = "step_into"
         self.over_frame = None
         self.preview = ValuePreview()
+        self.gate = threading.Lock()
+        self.step_thread = threading.get_ident()
+        self.conditions = {}
+        self.pause_requested = False
+        self.stop_on_exception = False
+        self.guards = {}
+        self.calls = threading.local()
+        self.paused_time = 0.0
+        self.closed = False
 
     def canonic(self, filename):
         """Одинаково разрешать пути при трассировке и постановке точек."""
@@ -53,13 +51,15 @@ class Debugger(bdb.Bdb):
             self.paths[filename] = canonical_path(filename)
         return self.paths[filename]
 
-    def add_breakpoint(self, filename, line):
+    def add_breakpoint(self, filename, line, condition=""):
         """Проверить и зарегистрировать точку в bdb."""
         filename = validate_breakpoint(filename, line)
+        expression = compile_condition(condition)
         if not self.get_break(filename, line):
             error = self.set_break(filename, line)
             if error:
                 raise ValueError(error)
+        self.conditions[filename, line] = expression
         return filename
 
     def apply_command(self, command, frame=None):
@@ -69,24 +69,53 @@ class Debugger(bdb.Bdb):
             filename, line = command["file"], command["line"]
             try:
                 if action == "add":
-                    self.add_breakpoint(filename, line)
+                    self.add_breakpoint(filename, line, command.get("condition", ""))
                 elif self.get_break(filename, line):
                     self.clear_break(filename, line)
+                    self.conditions.pop((self.canonic(filename), line), None)
             except ValueError as error:
                 self.send("breakpoint", action=action, file=filename, line=line, error=str(error))
             else:
-                self.send("breakpoint", action=action, file=filename, line=line, error=None)
-        elif frame is not None:
+                self.send("breakpoint", action=action, file=filename, line=line, condition=command.get("condition", ""), error=None)
+        elif action == "pause":
+            self.pause_requested = frame is None
+        elif action == "exceptions":
+            self.stop_on_exception = command["enabled"]
+        elif action == "guard":
+            filename = self.canonic(command["file"])
+            function = command["function"]
+            if command["milliseconds"]:
+                self.guards.setdefault(filename, {})[function] = command["milliseconds"] / 1000
+            elif filename in self.guards:
+                self.guards[filename].pop(function, None)
+                if not self.guards[filename]:
+                    del self.guards[filename]
+        elif action == "edit" and frame is not None:
+            frames = self.project_stack(frame)
+            try:
+                target, _ = frames[command["index"]]
+                change_local(target, command["name"], command["value"])
+            except (ValueError, IndexError) as error:
+                self.send("edit", error=str(error))
+            else:
+                self.send("edit", frames=self.snapshot(frame), index=command["index"])
+        elif frame is not None and action in ("continue", "step_into", "step_over"):
+            self.step_thread = threading.get_ident()
             self.mode = action
             self.over_frame = frame if action == "step_over" else None
             return True
         return False
 
     def program_file(self, filename):
-        return filename.startswith(self.roots) or filename in self.breaks
+        """Учитывать явно выбранные файлы даже за пределами рабочей папки."""
+        if filename in self.breaks or filename in self.guards:
+            return True
+        return filename.startswith(self.roots) and not filename.startswith(DEBUGGER_DIRECTORY)
 
     def should_step(self, frame):
         """При шаге через вызов дождаться текущего кадра или его возврата."""
+        if self.step_thread != threading.get_ident():
+            return False
         if self.mode != "step_over":
             return self.mode == "step_into"
         caller = frame.f_back
@@ -96,38 +125,120 @@ class Debugger(bdb.Bdb):
             caller = caller.f_back
         return True
 
-    def snapshot(self, frame):
-        """Вернуть стек от текущего кадра к вызывающим вместе с локальными именами."""
+    def project_stack(self, frame):
+        """Перечислить кадры проекта в порядке строк таблицы стека."""
         stack, _ = self.get_stack(frame, None)
-        frames = []
-        for item, line in reversed(stack):
-            filename = self.canonic(item.f_code.co_filename)
-            if item is frame or self.program_file(filename):
-                frames.append({
-                    "file": filename, "line": line, "function": item.f_code.co_name,
-                    "locals": [(name, type(value).__name__, self.preview.repr(value))
-                               for name, value in item.f_locals.items()],
-                })
-        return frames
+        return [(item, line) for item, line in reversed(stack)
+                if item is frame or self.program_file(self.canonic(item.f_code.co_filename))]
+
+    def snapshot(self, frame):
+        """Снять стек и значения в дочернем процессе."""
+        return [{"file": self.canonic(item.f_code.co_filename), "line": line,
+                 "function": item.f_code.co_name,
+                 "locals": [(name, type_name(value), self.preview.repr(value))
+                            for name, value in list(item.f_locals.items()) if type(name) is str]}
+                for item, line in self.project_stack(frame)]
+
+    def trace_dispatch(self, frame, event, arg):
+        """Трассировать кадры проекта и последовательно обрабатывать события потоков."""
+        filename = self.canonic(frame.f_code.co_filename)
+        if self.closed or not self.program_file(filename):
+            return None
+        with self.gate:
+            if self.closed:
+                return None
+            if event == "call":
+                function = frame.f_code.co_qualname
+                if function in self.guards.get(filename, {}):
+                    if not hasattr(self.calls, "active"):
+                        self.calls.active = {}
+                    self.calls.active[frame] = (filename, function, time.monotonic() - self.paused_time)
+            elif event in ("line", "return", "exception"):
+                timed_out = self.check_time(frame)
+                if event == "line":
+                    if not timed_out and frame.f_lineno > 0:
+                        self.user_line(frame)
+                elif event == "return":
+                    if hasattr(self.calls, "active"):
+                        self.calls.active.pop(frame, None)
+                    if frame is self.over_frame:
+                        self.step_to_caller(frame)
+                elif self.stop_on_exception and arg[2] is not None:
+                    # При раскрутке стека один и тот же exception приходит и в вызывающие кадры.
+                    origin = arg[2].tb_next
+                    if origin is None or not self.program_file(self.canonic(origin.tb_frame.f_code.co_filename)):
+                        self.pause(frame, "exception", detail=type_name(arg[1]))
+        return self.trace_dispatch
+
+    def step_to_caller(self, frame):
+        """Пропустить остальные вызовы в том же выражении после возврата."""
+        caller = frame.f_back
+        while caller and not self.program_file(self.canonic(caller.f_code.co_filename)):
+            caller = caller.f_back
+        self.over_frame = caller
+        if caller is None:
+            self.mode = "continue"
+
+    def check_time(self, frame):
+        """Проверить отдельные вызовы этого потока, включая внешние при рекурсии."""
+        active = getattr(self.calls, "active", None)
+        if not active:
+            return
+        now = time.monotonic() - self.paused_time
+        for caller, (filename, function, start) in reversed(active.items()):
+            limit = self.guards.get(filename, {}).get(function)
+            if limit is not None and now - start >= limit:
+                del active[caller]
+                self.pause(frame, "time", detail=f"{function} ≥ {limit * 1000:g} мс")
+                return True
+        return False
 
     def user_line(self, frame):
-        """Принять новые точки перед проверкой остановки на очередной строке."""
-        # bdb остаётся в режиме трассировки всех строк даже при «Продолжить».
+        """Применить команды перед проверкой паузы и точек на текущей строке."""
         command = self.receive(False)
         while command is not None:
             self.apply_command(command)
             command = self.receive(False)
-
         filename = self.canonic(frame.f_code.co_filename)
         if not self.program_file(filename):
             return
-        if self.break_here(frame):
-            reason = "breakpoint"
-        elif self.should_step(frame):
-            reason = "step"
-        else:
+        if self.pause_requested:
+            self.pause(frame, "pause")
             return
+        if self.break_here(frame):
+            line = bdb.Breakpoint.bpbynumber[self.currentbp].line
+            expression = self.conditions.get((filename, line))
+            try:
+                matches = expression is None or self.condition_matches(expression, frame)
+            except BaseException as error:
+                # Даже SystemExit из условия не должен завершать программу.
+                try:
+                    detail = f"{type_name(error)}: {error}"
+                except BaseException:
+                    detail = type_name(error)
+                self.pause(frame, "condition_error", detail=detail)
+                return
+            if matches:
+                self.pause(frame, "breakpoint")
+                return
+        if self.should_step(frame):
+            self.pause(frame, "step")
 
-        self.send("paused", reason=reason, frames=self.snapshot(frame))
+    @staticmethod
+    def condition_matches(expression, frame):
+        """Дать генераторам и lambda в условии доступ к локальным переменным."""
+        variables = frame.f_locals
+        namespace = frame.f_globals
+        if variables is not namespace:
+            namespace = {**namespace, **variables}
+        return bool(eval(expression, namespace, variables))
+
+    def pause(self, frame, reason, **data):
+        """Оставить канал управления за одним потоком до продолжения."""
+        start = time.monotonic()
+        self.pause_requested = False
+        self.send("paused", reason=reason, frames=self.snapshot(frame),
+                  thread=threading.current_thread().name, **data)
         while not self.apply_command(self.receive(True), frame):
             pass
+        self.paused_time += time.monotonic() - start

@@ -37,7 +37,10 @@ def load_scenario(filename):
         if (not isinstance(point, dict) or not isinstance(point.get("file"), str)
                 or type(point.get("line")) is not int):
             raise ValueError("Для каждой точки укажите путь file и целый номер строки line")
-        points.append((str(path.parent / Path(point["file"]).expanduser()), point["line"]))
+        condition = point.get("condition", "")
+        if not isinstance(condition, str):
+            raise ValueError("Условие точки condition должно быть строкой")
+        points.append((str(path.parent / Path(point["file"]).expanduser()), point["line"], condition))
 
     actions = data.get("actions", [])
     if not isinstance(actions, list) or any(action not in ("continue", "step_into", "step_over") for action in actions):

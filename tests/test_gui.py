@@ -108,3 +108,75 @@ class WindowTests(unittest.TestCase):
         output = window.output.get("1.0", "end")
         self.assertIn("ValueError: example", output)
         self.assertNotIn("Traceback", output)
+
+    def test_reload_same_file_when_opened_and_launched(self):
+        window = self.window
+        path = Path(self.script)
+        with patch("pt_debugger.gui.filedialog.askopenfilename", return_value=self.script):
+            window.choose_file(entry=True)
+            window.start()
+            self.wait_for(lambda: window.frames)
+            window.stop()
+            path.write_text("# новая версия\nvalue = 7\n", encoding="utf-8")
+            window.choose_file()
+            self.assertIn("value = 7", window.source.get("2.0", "2.end"))
+            path.write_text("# третья версия\n\nvalue = 8\n", encoding="utf-8")
+            window.start()
+            self.wait_for(lambda: window.frames)
+        self.assertIn("value = 8", window.source.get("3.0", "3.end"))
+        self.assertEqual(str(window.source.tag_ranges("current")[0]), "3.0")
+
+    def test_condition_guard_and_edit_from_window(self):
+        window = self.window
+        Path(self.script).write_text("def work(x):\n    return x\nprint(work(3))\n", encoding="utf-8")
+        window.target.set(self.script)
+        window.open_source(self.script)
+        window.toggle_breakpoint(self.script, 2)
+        window.breakpoints.selection_set(window.breakpoints.get_children()[0])
+        with patch("pt_debugger.gui.simpledialog.askstring", return_value="x == 3"):
+            window.configure_condition()
+        with patch("pt_debugger.gui.simpledialog.askstring", return_value="work"), \
+                patch("pt_debugger.gui.simpledialog.askinteger", return_value=2000):
+            window.configure_guard()
+        self.assertEqual(window.guards[self.script, "work"], 2000)
+        window.start()
+        self.wait_for(lambda: window.frames)
+        window.resume("continue")
+        self.wait_for(lambda: window.frames and window.frames[0]["line"] == 2)
+        window.stack.selection_set("1")
+        window.select_frame()
+        self.assertEqual(str(window.source.tag_ranges("current")[0]), "3.0")
+        window.stack.selection_set("0")
+        window.select_frame()
+        self.assertEqual(str(window.source.tag_ranges("current")[0]), "2.0")
+        window.locals.selection_set(window.locals.get_children()[0])
+        with patch("pt_debugger.gui.simpledialog.askstring", return_value="9"):
+            window.edit_local()
+        self.wait_for(lambda: window.status.get() == "Значение изменено")
+        window.resume("continue")
+        self.wait_for(lambda: window.session is None)
+        self.assertIn("9", window.output.get("1.0", "end"))
+
+    def test_failed_reload_does_not_leave_stale_source(self):
+        self.assertTrue(self.window.open_source(self.script))
+        Path(self.script).write_bytes(b"# coding: unknown-encoding\n")
+        self.assertFalse(self.window.open_source(self.script, reload=True))
+        self.assertIsNone(self.window.source_file)
+        self.assertNotIn("value = 42", self.window.source.get("1.0", "end"))
+        self.assertIn("Не удалось прочитать", self.window.status.get())
+
+    def test_guard_checks_method_name_without_executing_script(self):
+        source = Path(self.script)
+        source.write_text("raise RuntimeError()\nclass Task:\n    def run(self):\n        pass\n", encoding="utf-8")
+        window = self.window
+        window.open_source(self.script)
+        with patch("pt_debugger.gui.simpledialog.askstring", side_effect=["run", "Task.run", "Task.run"]), \
+                patch("pt_debugger.gui.simpledialog.askinteger", side_effect=[100, 0]):
+            window.configure_guard()
+            self.assertIn("не найдена", window.status.get())
+            self.assertFalse(window.guards)
+            window.configure_guard()
+            self.assertEqual(window.guards[self.script, "Task.run"], 100)
+            source.write_text("pass\n", encoding="utf-8")
+            window.configure_guard()
+            self.assertFalse(window.guards)
